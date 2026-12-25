@@ -33,6 +33,13 @@ const hostpath = (u) => { try { const x = new URL(u); return x.hostname.replace(
 const hnJunk = (l) => !l.company || HNBAD.test(hostpath(l.url)) || NOKYC.test(l.name || "");
 // Pirated-software / SEO-spam repos that tag popular topics to ride them (e.g. "AML Maple" karaoke crack tagged topic:aml).
 const CRACK = /\b(crack|keygen|nulled|warez|repack|cracked|patch.?repo|aml.?maple|activation.?key|license.?key|serial.?key)\b/i;
+// Same class, checked on name AND description and on stored leads too: CRACK alone let "Identity V" game cheats and account generators through.
+const UNSAFE = /\b(crack(ed|s)?|keygens?|nulled|warez|repack(ed)?|pre-?activated|patch.?repo|aml.?maple|aimbot|triggerbot|(?<!anti-)cheats?|mod.?(loader|menu)|account.?generator|lifetime access|(bypass|skip)\W+(\S+\W+){0,3}(invite|licen[sc]e|activation)|dll.?injection)\b/i;
+const unsafeText = (l) => /^(GitHub|Building with)$/.test(l.source) && (CRACK.test(l.name || "") || UNSAFE.test((l.name || "") + " " + (l.desc || "")));
+// Throwaway accounts are how lure repos arrive. A personal account under 60 days old, or one GitHub has removed (404), is not a lead.
+// ponytail: young ORGS are kept (they can be real startups) and any other API error keeps the lead, so this lowers risk, it does not
+// scan anything. Upgrade path: a malware lookup per repo URL if lures still get through.
+const unsafeOwner = (status, d, at) => status === 404 || (status === 200 && d.type === "User" && at - Date.parse(d.created_at) < 60 * 864e5);
 // AI-agent / MCP / dev-tool / security-tool projects that mis-tag identity & fintech topics to ride them. NOT buyers (no compliance budget; mostly brand-new 0-star repos). Verified 2026-06-22 to remove 22 such leads and zero real buyers.
 const TOOL = /\b(mcp server|model context protocol|coding agent|agent framework|agent skills|llm[ -]?agent|langgraph|langchain|prompt injection|burp suite|claude code|ai agents?|gpg|pgp key|keygen|skip-invite|behavioral assurance|paste.?ready prompts?)\b/i;
 const VENDOR = /^(persona|plaid|privy|onfido|sumsub|sumsubstance|innovatrics|doubangotelecom|faceonlive|kby-ai|veriff|auth0|okta|workos|clerkinc|complycube|verifyblind|vouchsafe|microblink)\//i;
@@ -363,6 +370,7 @@ async function main() {
   const cutoff = now - 60 * 864e5;
   let all = [...store.values()].filter((l) => (l.last_seen || now) > cutoff);
   all = all.filter((l) => !(l.author && OWNER_DENY.has(l.author.toLowerCase())));
+  all = all.filter((l) => !unsafeText(l)); // piracy, cheats, account generators: fresh and stored
   all = all.filter((l) => !(l.source === "GitHub" && TOOL.test((l.name || "") + " " + (l.desc || "")))); // prune already-stored AI-agent/MCP/tool junk
   all = all.filter((l) => !(l.source === "GitHub" && OFF.test((l.name || "") + " " + (l.desc || "")))); // prune already-stored off-domain junk (trading bots, expense trackers, adtech)
   all = all.filter((l) => !(l.source === "GitHub" && VENDOR.test(l.name || ""))); // prune already-stored identity-verification vendors (competitors, not buyers: Sumsub/SumSubstance, Innovatrics, etc.)
@@ -403,7 +411,29 @@ async function main() {
   const laneSeen = {}, guaranteed = [], overflow = [];
   for (const l of all) { laneSeen[l.source] = (laneSeen[l.source] || 0) + 1; (laneSeen[l.source] <= (QUOTA[l.source] || 0) ? guaranteed : overflow).push(l); }
   all = guaranteed.concat(overflow).slice(0, 300).sort((a, b) => b.score - a.score); // re-sort so the written order stays pure score, as the site expects
+  const owners = [...new Set(all.filter((l) => /^(GitHub|Building with)$/.test(l.source) && l.author).map((l) => l.author))], bad = new Set();
+  for (const o of owners) {
+    try { const r = await fetch(`https://api.github.com/users/${o}`, { headers: { Accept: "application/vnd.github+json", "User-Agent": "enforcer-radar", ...(GH ? { Authorization: "Bearer " + GH } : {}) } }); if (unsafeOwner(r.status, r.ok ? await r.json() : null, now)) bad.add(o); } catch (e) {}
+    await sleep(90);
+  }
+  all = all.filter((l) => !(/^(GitHub|Building with)$/.test(l.source) && bad.has(l.author)));
   writeFileSync("leads.json", JSON.stringify({ updated_at: new Date().toISOString(), count: all.length, leads: all }, null, 0));
   console.log(`scan done: ${fresh.length} fresh, +${added} new, ~${updated} updated, ${all.length} stored`);
 }
-main();
+// node scan.mjs --check : offline self-check of the unsafe-repo screen, no network, writes nothing
+function check() {
+  const t = (name, desc, want, source = "GitHub") => { if (unsafeText({ name, desc, source }) !== want) throw new Error("screen wrong for " + name); };
+  t("a/Aml-Maple-7.32", "Full Setup Installer", true);
+  t("a/IdentityV", "undetected Identity V cheat for Windows 10/11, Aimbot", true);
+  t("a/netflix-account-generator-free", "", true);
+  t("a/tool", "Skip the license activation prompt", true);
+  t("a/aml-dashboard", "Quantifies undetected laundering", false);
+  t("a/benchmark", "anti-cheat topology for financial crime tests", false);
+  t("walt-id/waltid-identity", "digital identity, key generation and wallets", false);
+  t("Head of Fraud", "crack down on fraud", false, "Hiring");
+  const at = Date.parse("2026-12-25"), o = (type, created_at) => ({ type, created_at });
+  if (!unsafeOwner(404, null, at) || !unsafeOwner(200, o("User", "2026-12-21"), at)) throw new Error("throwaway owner kept");
+  if (unsafeOwner(200, o("Organization", "2026-12-21"), at) || unsafeOwner(200, o("User", "2020-01-01"), at) || unsafeOwner(403, null, at)) throw new Error("good owner dropped");
+  console.log("check ok");
+}
+if (process.argv[2] === "--check") check(); else main();
