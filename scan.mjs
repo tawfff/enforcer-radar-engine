@@ -40,6 +40,10 @@ const unsafeText = (l) => /^(GitHub|Building with)$/.test(l.source) && (CRACK.te
 // ponytail: young ORGS are kept (they can be real startups) and any other API error keeps the lead, so this lowers risk, it does not
 // scan anything. Upgrade path: a malware lookup per repo URL if lures still get through.
 const unsafeOwner = (status, d, at) => status === 404 || (status === 200 && d.type === "User" && at - Date.parse(d.created_at) < 60 * 864e5);
+// Repo farms: older personal accounts that mass-produce template repos, so the 60-day rule cannot see them (found 2026-12-25: 10 owners,
+// 100+ repos each inside 10 days, 16 of them listed). The tell is the 100th-newest repo being under 45 days old.
+// ponytail: forks count as repos, so a mass-forker is dropped too. Costs one extra API call, only for personal accounts with 100+ repos.
+const farmOwner = (dates, at) => dates.length >= 100 && at - Date.parse(dates[99]) < 45 * 864e5;
 // AI-agent / MCP / dev-tool / security-tool projects that mis-tag identity & fintech topics to ride them. NOT buyers (no compliance budget; mostly brand-new 0-star repos). Verified 2026-06-22 to remove 22 such leads and zero real buyers.
 const TOOL = /\b(mcp server|model context protocol|coding agent|agent framework|agent skills|llm[ -]?agent|langgraph|langchain|prompt injection|burp suite|claude code|ai agents?|gpg|pgp key|keygen|skip-invite|behavioral assurance|paste.?ready prompts?)\b/i;
 const VENDOR = /^(persona|plaid|privy|onfido|sumsub|sumsubstance|innovatrics|doubangotelecom|faceonlive|kby-ai|veriff|auth0|okta|workos|clerkinc|complycube|verifyblind|vouchsafe|microblink)\//i;
@@ -413,7 +417,15 @@ async function main() {
   all = guaranteed.concat(overflow).slice(0, 300).sort((a, b) => b.score - a.score); // re-sort so the written order stays pure score, as the site expects
   const owners = [...new Set(all.filter((l) => /^(GitHub|Building with)$/.test(l.source) && l.author).map((l) => l.author))], bad = new Set();
   for (const o of owners) {
-    try { const r = await fetch(`https://api.github.com/users/${o}`, { headers: { Accept: "application/vnd.github+json", "User-Agent": "enforcer-radar", ...(GH ? { Authorization: "Bearer " + GH } : {}) } }); if (unsafeOwner(r.status, r.ok ? await r.json() : null, now)) bad.add(o); } catch (e) {}
+    try {
+      const headers = { Accept: "application/vnd.github+json", "User-Agent": "enforcer-radar", ...(GH ? { Authorization: "Bearer " + GH } : {}) };
+      const r = await fetch(`https://api.github.com/users/${o}`, { headers }), d = r.ok ? await r.json() : null;
+      if (unsafeOwner(r.status, d, now)) bad.add(o);
+      else if (d && d.type === "User" && d.public_repos >= 100) {
+        const rr = await fetch(`https://api.github.com/users/${o}/repos?sort=created&direction=desc&per_page=100`, { headers });
+        if (rr.ok && farmOwner((await rr.json()).map((x) => x.created_at), now)) bad.add(o);
+      }
+    } catch (e) {}
     await sleep(90);
   }
   all = all.filter((l) => !(/^(GitHub|Building with)$/.test(l.source) && bad.has(l.author)));
@@ -434,6 +446,9 @@ function check() {
   const at = Date.parse("2026-12-25"), o = (type, created_at) => ({ type, created_at });
   if (!unsafeOwner(404, null, at) || !unsafeOwner(200, o("User", "2026-12-21"), at)) throw new Error("throwaway owner kept");
   if (unsafeOwner(200, o("Organization", "2026-12-21"), at) || unsafeOwner(200, o("User", "2020-01-01"), at) || unsafeOwner(403, null, at)) throw new Error("good owner dropped");
+  const made = (n, day) => Array(n).fill(day);
+  if (!farmOwner(made(100, "2026-12-15"), at) || !farmOwner([...made(93, "2026-12-15"), ...made(7, "2026-11-20")], at)) throw new Error("repo farm kept");
+  if (farmOwner(made(99, "2026-12-15"), at) || farmOwner([...made(60, "2026-12-15"), ...made(40, "2024-01-01")], at)) throw new Error("real developer dropped");
   console.log("check ok");
 }
 if (process.argv[2] === "--check") check(); else main();
